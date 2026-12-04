@@ -258,6 +258,37 @@
       font-weight: 600;
     }
 
+    .call-suggestions {
+      display: grid;
+      gap: 10px;
+    }
+
+    .call-suggestion + .call-suggestion {
+      border-top: 1px solid var(--line);
+      padding-top: 9px;
+    }
+
+    .call-suggestion-name {
+      color: var(--muted);
+      font-size: 10px;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+    }
+
+    .call-sell {
+      color: #16794b;
+    }
+
+    .call-no-sale {
+      color: #b42318;
+    }
+
+    .call-detail {
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 600;
+    }
+
     .metric-secondary {
       margin-top: 3px;
       color: var(--muted);
@@ -427,7 +458,7 @@
           <div class="metric-value small" id="metric-term-breakdown">--</div>
         </div>
         <div class="metric-card">
-          <div class="metric-label">Suggested Call</div>
+          <div class="metric-label">Suggested Calls</div>
           <div class="metric-value small" id="metric-suggested-term">--</div>
         </div>
         <div class="metric-card">
@@ -486,6 +517,11 @@
     const DEFAULT_MA_TYPE = "simple";
     const DEFAULT_DELAY_DAYS = 10;
     const DEFAULT_DELTA = 0.20;
+    const FLOOR_CALL_LOOKBACK_DAYS = 10;
+    const FLOOR_CALL_PRICE_RANK = 0.80;
+    const FLOOR_CALL_SURVIVAL = 0.85;
+    const FLOOR_CALL_TERM_DAYS = 5;
+    const FLOOR_CALL_DELTA = 0.28;
     const DEFAULT_SURVIVAL_THRESHOLD = 0.50;
     const DEFAULT_STARTING_CAPITAL = 10000;
     const DEFAULT_WHIPSAW_MULTIPLE = 2;
@@ -504,6 +540,10 @@
     let activeRangeEndIndex = null;
     let loadedTicker = "";
     let dragState = null;
+
+    function getDisplayDays() {
+      return parseIntParam(["days", "DAYS", "display_days", "displayDays"], 0, 1);
+    }
 
     function setStatus(message, isError = false) {
       statusEl.textContent = message;
@@ -1951,15 +1991,24 @@
         }
 
         if (invested && !activeOption) {
-          const suggestion = config.delta <= 0
-            ? { termDays: 0, estSurvival: 0, rawSurvival: 0 }
-            : chooseSuggestedTerm(points, maSeries, tradeSignalSeries, config.maType, i, config.survivalThreshold, config.delta, survivalCalibration, config.maxTerm, config.smaWindow);
+          const floorCall = config.delta > 0 && currentRegime === "Floor hold"
+            ? floorHoldCallSetup(points, i, lastCompletedRoundTripSalePrice)
+            : null;
+          const suggestion = floorCall
+            ? (floorCall.actionable
+              ? { termDays: FLOOR_CALL_TERM_DAYS, estSurvival: floorCall.currentSurvival, rawSurvival: floorCall.currentSurvival }
+              : { termDays: 0, estSurvival: floorCall.currentSurvival || 0, rawSurvival: floorCall.currentSurvival || 0 })
+            : (config.delta <= 0
+              ? { termDays: 0, estSurvival: 0, rawSurvival: 0 }
+              : chooseSuggestedTerm(points, maSeries, tradeSignalSeries, config.maType, i, config.survivalThreshold, config.delta, survivalCalibration, config.maxTerm, config.smaWindow));
           termCounts[suggestion.termDays] += 1;
           if (suggestion.termDays > 0) {
             const expirationIndex = Math.min(i + suggestion.termDays, points.length - 1);
             const timeToExpiry = Math.max((expirationIndex - i) / DAYS_PER_YEAR, 1 / DAYS_PER_YEAR);
             const sigma = estimateSigma(points, i);
-            const strike = roundOptionStrike(findStrike(price, timeToExpiry, CASH_RATE, sigma, config.delta));
+            const strike = floorCall
+              ? floorCall.quote.strike
+              : roundOptionStrike(findStrike(price, timeToExpiry, CASH_RATE, sigma, config.delta));
             const premium = callPrice(price, strike, timeToExpiry, CASH_RATE, sigma);
             cash += shares * premium;
             if (openRoundTrip) {
@@ -2106,6 +2155,134 @@
         return "No sale";
       }
       return String(quote.termDays) + " days | Limit " + formatMoneyCents(quote.limit) + " | Strike " + formatMoney(quote.strike);
+    }
+
+    function floorHoldCallSetup(points, latestIndex, floorPrice) {
+      const historyStart = latestIndex - FLOOR_CALL_LOOKBACK_DAYS;
+      if (historyStart < 0) {
+        return {
+          actionable: false,
+          detail: "Not enough completed sessions for the 10-day trigger."
+        };
+      }
+
+      // Exclude the latest bar so an updating intraday bar can cross a fixed,
+      // pre-market threshold based only on completed sessions.
+      const completedCloses = points
+        .slice(historyStart, latestIndex)
+        .map((point) => point.close)
+        .filter(Number.isFinite);
+      if (completedCloses.length !== FLOOR_CALL_LOOKBACK_DAYS) {
+        return {
+          actionable: false,
+          detail: "Not enough completed sessions for the 10-day trigger."
+        };
+      }
+
+      const sortedCloses = completedCloses.slice().sort((left, right) => left - right);
+      const rankIndex = Math.max(0, Math.ceil(FLOOR_CALL_PRICE_RANK * sortedCloses.length) - 1);
+      const priceRankTrigger = sortedCloses[rankIndex];
+      const currentPrice = points[latestIndex].close;
+      const sigma = estimateSigma(points, latestIndex);
+      const drift = estimateDrift(points, latestIndex);
+      if (!(floorPrice > 0)) {
+        return {
+          actionable: false,
+          detail: "The current floor price is unavailable."
+        };
+      }
+
+      const floorSurvival = (price) => 1 - forcedSaleProbability(
+        price,
+        floorPrice,
+        sigma,
+        drift,
+        FLOOR_CALL_TERM_DAYS
+      );
+      let lower = floorPrice;
+      let upper = Math.max(currentPrice, priceRankTrigger, floorPrice * 1.01);
+      while (floorSurvival(upper) < FLOOR_CALL_SURVIVAL && upper < floorPrice * 4) {
+        upper *= 1.05;
+      }
+      for (let iteration = 0; iteration < 60; iteration += 1) {
+        const midpoint = (lower + upper) / 2;
+        if (floorSurvival(midpoint) >= FLOOR_CALL_SURVIVAL) {
+          upper = midpoint;
+        } else {
+          lower = midpoint;
+        }
+      }
+      const survivalTrigger = upper;
+      const trigger = Math.max(priceRankTrigger, survivalTrigger);
+      const currentSurvival = floorSurvival(currentPrice);
+      const actionable = currentPrice > trigger && currentSurvival >= FLOOR_CALL_SURVIVAL;
+      const samplePrice = actionable ? currentPrice : Math.max(currentPrice, trigger + 0.01);
+      const timeToExpiry = FLOOR_CALL_TERM_DAYS / DAYS_PER_YEAR;
+      const deltaStrike = roundOptionStrike(findStrike(samplePrice, timeToExpiry, CASH_RATE, sigma, FLOOR_CALL_DELTA));
+      const strike = Math.max(deltaStrike, Math.ceil(Math.max(...completedCloses)));
+      const limit = callPrice(samplePrice, strike, timeToExpiry, CASH_RATE, sigma);
+
+      return {
+        actionable,
+        trigger,
+        currentSurvival,
+        quote: {
+          strike,
+          limit,
+          termDays: FLOOR_CALL_TERM_DAYS
+        }
+      };
+    }
+
+    function floorHoldCallOverlay(points, simulation) {
+      if (!points.length || !simulation || simulation.currentRegime !== "Floor hold") {
+        return {
+          actionable: false,
+          detail: "Available only while the model is in Floor hold."
+        };
+      }
+      return floorHoldCallSetup(points, points.length - 1, simulation.floorHoldPrice);
+    }
+
+    function callSuggestionHtml(name, quote) {
+      const statusClass = quote ? "call-sell" : "call-no-sale";
+      const status = quote ? "Sell call" : "No sale";
+      const detail = quote ? formatSuggestedCallQuote(quote) : "";
+      return '<div class="call-suggestion">' +
+        '<div class="call-suggestion-name">' + name + '</div>' +
+        '<div class="' + statusClass + '">' + status + '</div>' +
+        (detail ? '<div class="call-detail">' + detail + '</div>' : '') +
+        '</div>';
+    }
+
+    function floorCallSuggestionHtml(overlay) {
+      if (!overlay.actionable) {
+        const triggerDetail = overlay.quote
+          ? '<div class="call-sell">Sell call when price &gt; ' + formatMoneyCents(overlay.trigger) + '</div>' +
+            '<div class="call-detail">Sample at trigger: ' + formatSuggestedCallQuote(overlay.quote) + '</div>' +
+            '<div class="call-detail">Requires 5-day floor survival ≥ ' + formatPercent(FLOOR_CALL_SURVIVAL) + '.</div>'
+          : '<div class="call-detail">' + overlay.detail + '</div>';
+        return '<div class="call-suggestion">' +
+          '<div class="call-suggestion-name">Floor-hold overlay</div>' +
+          '<div class="call-no-sale">No sale</div>' +
+          triggerDetail +
+          '</div>';
+      }
+
+      return '<div class="call-suggestion">' +
+        '<div class="call-suggestion-name">Floor-hold overlay</div>' +
+        '<div class="call-sell">Sell call now — price &gt; ' + formatMoneyCents(overlay.trigger) + '</div>' +
+        '<div class="call-detail">' + formatSuggestedCallQuote(overlay.quote) + '</div>' +
+        '<div class="call-detail">5-day floor survival: ' + formatPercent(overlay.currentSurvival) + '</div>' +
+        '</div>';
+    }
+
+    function formatSuggestedCalls(currentQuote, floorOverlay) {
+      return '<div class="call-suggestions">' +
+        callSuggestionHtml("Current model", currentQuote) +
+        floorCallSuggestionHtml(floorOverlay) +
+        '<div class="call-detail">Regular market hours only. Option prices are estimates.</div>' +
+        '</div>';
     }
 
     function formatSlopePercent(value) {
@@ -2647,6 +2824,18 @@
       const endIndex = clampRangeEndIndex(points);
       activeRangeEndIndex = endIndex;
       const endDate = points[endIndex].date;
+      if (range.startsWith("DAYS:")) {
+        const requestedDays = Math.max(1, Number.parseInt(range.slice(5), 10) || 1);
+        const startIndex = Math.max(0, endIndex - requestedDays + 1);
+        const startDate = points[startIndex].date;
+        return {
+          points: points.slice(startIndex, endIndex + 1),
+          maSeries: maSeries.slice(startIndex, endIndex + 1),
+          signalSeries: signalSeries.slice(startIndex, endIndex + 1),
+          equitySeries: equitySeries.slice(startIndex, endIndex + 1),
+          signalEvents: signalEvents.filter((event) => event.date >= startDate && event.date <= endDate)
+        };
+      }
       const startDate = rangeStartDate(endDate, range);
       if (!startDate) {
         return { points, maSeries, signalSeries, equitySeries, signalEvents };
@@ -2684,7 +2873,7 @@
         setStatus(
           "Showing " + sliced.points.length + " trading days from " +
           formatDate(sliced.points[0].date) + " to " + formatDate(sliced.points[sliced.points.length - 1].date) +
-          (activeRange === "MAX" ? "." : " (" + activeRange + " view; drag chart left/right to pan).")
+          (activeRange === "MAX" ? "." : " (" + (activeRange.startsWith("DAYS:") ? sliced.points.length + "-day" : activeRange) + " view; drag chart left/right to pan).")
         );
       }
 
@@ -3148,7 +3337,9 @@
       metricPositionEl.innerHTML = formatPositionMetric(simulation.currentInvestmentLabel, simulation.currentRegime);
       metricCurrentLabelEl.textContent = isZeroLineSignalType(config.maType) && isLeastSquaresType(config.maType) && !isPredictedLeastSquaresType(config.maType) ? "Price / Slope" : "Current";
       metricCurrentEl.innerHTML = formatCurrentMetric(points, simulation.smaSeries, simulation.signalSeries, config, simulation);
-      metricSuggestedTermEl.textContent = formatSuggestedCallQuote(suggestedCallQuote(points, config, suggestion));
+      const currentCallQuote = suggestedCallQuote(points, config, suggestion);
+      const floorCallOverlay = floorHoldCallOverlay(points, simulation);
+      metricSuggestedTermEl.innerHTML = formatSuggestedCalls(currentCallQuote, floorCallOverlay);
       metricExpiredOtmEl.textContent = String(simulation.expiredOtmCount) + " | " + formatMoney(simulation.expiredOtmPnl);
       metricForcedSalesEl.textContent = String(simulation.boughtBackCount) + " | " + formatMoney(simulation.boughtBackPnl);
       metricCalloutsEl.textContent = String(simulation.assignedCount) + " | " + formatMoney(simulation.assignedPnl);
@@ -3235,9 +3426,30 @@
         "&STARTING_CAPITAL=" + encodeURIComponent(config.startingCapital.toFixed(2)) +
         "&WHIPSAW_DAYS=" + encodeURIComponent(config.whipsawDays)
       );
-      return config.maxTerm === null
+      const target = config.maxTerm === null
         ? baseUrl
         : baseUrl + "&maxterm=" + encodeURIComponent(config.maxTerm);
+      if (activeRange === "MAX") {
+        return target;
+      }
+      const visibleDays = sliceSeriesByRange(latestPoints, latestMaSeries, latestSignalSeries, latestEquitySeries, latestSignalEvents, activeRange).points.length;
+      return visibleDays > 0 ? target + "&days=" + encodeURIComponent(visibleDays) : target;
+    }
+
+    function updateDisplayDaysUrl() {
+      const url = new URL(window.location.href);
+      if (activeRange === "MAX") {
+        for (const name of ["days", "DAYS", "display_days", "displayDays"]) {
+          url.searchParams.delete(name);
+        }
+      } else {
+        for (const name of ["DAYS", "display_days", "displayDays"]) {
+          url.searchParams.delete(name);
+        }
+        const visibleDays = sliceSeriesByRange(latestPoints, latestMaSeries, latestSignalSeries, latestEquitySeries, latestSignalEvents, activeRange).points.length;
+        url.searchParams.set("days", String(visibleDays));
+      }
+      window.history.replaceState({}, "", url.pathname + url.search + url.hash);
     }
 
     function readFormConfig() {
@@ -3271,6 +3483,8 @@
     }
 
     const ticker = getTicker();
+    const initialDisplayDays = getDisplayDays();
+    activeRange = initialDisplayDays > 0 ? "DAYS:" + initialDisplayDays : "MAX";
     const initialSmaWindow = getSmaWindow();
     const config = {
       smaWindow: initialSmaWindow,
@@ -3294,6 +3508,7 @@
       activeRange = button.dataset.range || "MAX";
       activeRangeEndIndex = null;
       renderChartRange(readFormConfig());
+      updateDisplayDaysUrl();
     });
 
     downloadYearlyCsvEl.addEventListener("click", () => {
