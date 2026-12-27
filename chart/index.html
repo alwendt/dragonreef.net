@@ -394,6 +394,7 @@
             <label class="param">Delta <input id="delta-input" type="number" min="0" max="0.99" step="0.01" aria-label="Call delta"></label>
             <label class="param">Delay <input id="delay-input" type="number" min="0" step="1" aria-label="Delay days"></label>
             <label class="param">Survival <input id="option-days-input" type="number" min="0" max="0.99" step="0.01" aria-label="Survival probability threshold"></label>
+            <label class="param">Call %ile <input id="call-price-rank-input" type="number" min="0" max="100" step="10" aria-label="Call sale price percentile; zero disables the filter"></label>
             <label class="param">Max Term <input id="max-term-input" type="number" min="1" step="1" placeholder="Auto" aria-label="Maximum call term in days"></label>
             <label class="param">Hold <input id="whipsaw-input" type="number" min="0" step="1" aria-label="Whipsaw holdoff trading days"></label>
             <button type="submit" class="secondary">Run</button>
@@ -491,6 +492,7 @@
     const deltaInput = document.getElementById("delta-input");
     const delayInput = document.getElementById("delay-input");
     const optionDaysInput = document.getElementById("option-days-input");
+    const callPriceRankInput = document.getElementById("call-price-rank-input");
     const maxTermInput = document.getElementById("max-term-input");
     const whipsawInput = document.getElementById("whipsaw-input");
     const rangeControlsEl = document.getElementById("range-controls");
@@ -517,8 +519,9 @@
     const DEFAULT_MA_TYPE = "simple";
     const DEFAULT_DELAY_DAYS = 10;
     const DEFAULT_DELTA = 0.20;
+    const DEFAULT_CALL_PRICE_RANK = 0.80;
+    const CALL_PRICE_RANK_LOOKBACK_DAYS = 10;
     const FLOOR_CALL_LOOKBACK_DAYS = 10;
-    const FLOOR_CALL_PRICE_RANK = 0.80;
     const FLOOR_CALL_SURVIVAL = 0.85;
     const FLOOR_CALL_TERM_DAYS = 5;
     const FLOOR_CALL_DELTA = 0.28;
@@ -757,6 +760,15 @@
 
     function getSurvivalThreshold() {
       return parseFloatParam(["SURVIVAL_PROB", "survival_prob", "survivalProb", "SURVIVAL"], DEFAULT_SURVIVAL_THRESHOLD, 0, 0.99);
+    }
+
+    function getCallPriceRank() {
+      return parseFloatParam(
+        ["CALL_PRICE_RANK", "call_price_rank", "callPriceRank", "CALL_PERCENTILE", "call_percentile"],
+        DEFAULT_CALL_PRICE_RANK,
+        0,
+        1.00
+      );
     }
 
     function getDelayDays() {
@@ -1804,6 +1816,7 @@
     }
 
       function simulateStrategy(points, config) {
+      const callPriceRank = Number.isFinite(config.callPriceRank) ? config.callPriceRank : DEFAULT_CALL_PRICE_RANK;
       const maSeries = computeMa(points, config.smaWindow, config.maType);
       const signalSeries = computeSignalSeries(points, config.smaWindow, config.maType);
       const tradeSignalSeries = computeTradeSignalSeries(points, maSeries, signalSeries, config);
@@ -1823,6 +1836,7 @@
       let boughtBackPnl = 0;
       let assignedCount = 0;
       let assignedPnl = 0;
+      let pendingAssignmentRepurchase = false;
       let investedDays = 0;
       let currentInvestmentLabel = "100%";
       let previousInvestedState = null;
@@ -1866,12 +1880,29 @@
         const hasSignal = hasTradeSignal(tradeSignal);
         let justExited = false;
 
+        if (pendingAssignmentRepurchase) {
+          signalEvents.push({
+            date: points[i].date,
+            price,
+            action: "Assignment repurchase",
+            reason: "Repurchased after covered-call assignment"
+          });
+          pendingAssignmentRepurchase = false;
+        }
+
         if (invested && activeOption && activeOption.expirationIndex === i) {
           const optionShares = activeOption.coveredShares;
           const premiumDollars = optionShares * activeOption.premium;
           if (price > activeOption.strike) {
             assignedCount += 1;
             assignedPnl += premiumDollars + optionShares * activeOption.strike - optionShares * price;
+            signalEvents.push({
+              date: points[i].date,
+              price: activeOption.strike,
+              action: "Assignment sale",
+              reason: "Covered call assigned"
+            });
+            pendingAssignmentRepurchase = true;
             if (openRoundTrip) {
               openRoundTrip.callsAssigned += 1;
             }
@@ -1992,15 +2023,20 @@
 
         if (invested && !activeOption) {
           const floorCall = config.delta > 0 && currentRegime === "Floor hold"
-            ? floorHoldCallSetup(points, i, lastCompletedRoundTripSalePrice)
+            ? floorHoldCallSetup(points, i, lastCompletedRoundTripSalePrice, callPriceRank)
+            : null;
+          const regularCallPriceRank = config.delta > 0 && currentRegime !== "Floor hold"
+            ? callPriceRankSetup(points, i, CALL_PRICE_RANK_LOOKBACK_DAYS, callPriceRank)
             : null;
           const suggestion = floorCall
             ? (floorCall.actionable
               ? { termDays: FLOOR_CALL_TERM_DAYS, estSurvival: floorCall.currentSurvival, rawSurvival: floorCall.currentSurvival }
               : { termDays: 0, estSurvival: floorCall.currentSurvival || 0, rawSurvival: floorCall.currentSurvival || 0 })
+            : (regularCallPriceRank && !regularCallPriceRank.actionable
+              ? { termDays: 0, estSurvival: 0, rawSurvival: 0 }
             : (config.delta <= 0
               ? { termDays: 0, estSurvival: 0, rawSurvival: 0 }
-              : chooseSuggestedTerm(points, maSeries, tradeSignalSeries, config.maType, i, config.survivalThreshold, config.delta, survivalCalibration, config.maxTerm, config.smaWindow));
+              : chooseSuggestedTerm(points, maSeries, tradeSignalSeries, config.maType, i, config.survivalThreshold, config.delta, survivalCalibration, config.maxTerm, config.smaWindow)));
           termCounts[suggestion.termDays] += 1;
           if (suggestion.termDays > 0) {
             const expirationIndex = Math.min(i + suggestion.termDays, points.length - 1);
@@ -2063,6 +2099,7 @@
         investedSeries,
         currentRegime,
         currentInvestmentLabel,
+        floorPrice: lastCompletedRoundTripLostMoney ? lastCompletedRoundTripSalePrice : null,
         floorHoldPrice: currentRegime === "Floor hold" ? lastCompletedRoundTripSalePrice : null,
         survivalCalibration,
         sales,
@@ -2157,31 +2194,57 @@
       return String(quote.termDays) + " days | Limit " + formatMoneyCents(quote.limit) + " | Strike " + formatMoney(quote.strike);
     }
 
-    function floorHoldCallSetup(points, latestIndex, floorPrice) {
-      const historyStart = latestIndex - FLOOR_CALL_LOOKBACK_DAYS;
-      if (historyStart < 0) {
+    function callPriceRankSetup(points, latestIndex, lookbackDays, priceRank) {
+      if (!(priceRank > 0)) {
         return {
-          actionable: false,
-          detail: "Not enough completed sessions for the 10-day trigger."
+          actionable: true,
+          disabled: true,
+          detail: "Price percentile filter is off."
         };
       }
 
-      // Exclude the latest bar so an updating intraday bar can cross a fixed,
-      // pre-market threshold based only on completed sessions.
+      const historyStart = latestIndex - lookbackDays;
+      if (historyStart < 0) {
+        return {
+          actionable: false,
+          detail: "Not enough completed sessions for the " + lookbackDays + "-day price trigger."
+        };
+      }
+
+      // Exclude the latest bar so the threshold is fixed before today's close.
       const completedCloses = points
         .slice(historyStart, latestIndex)
         .map((point) => point.close)
         .filter(Number.isFinite);
-      if (completedCloses.length !== FLOOR_CALL_LOOKBACK_DAYS) {
+      if (completedCloses.length !== lookbackDays) {
         return {
           actionable: false,
-          detail: "Not enough completed sessions for the 10-day trigger."
+          detail: "Not enough completed sessions for the " + lookbackDays + "-day price trigger."
         };
       }
 
       const sortedCloses = completedCloses.slice().sort((left, right) => left - right);
-      const rankIndex = Math.max(0, Math.ceil(FLOOR_CALL_PRICE_RANK * sortedCloses.length) - 1);
-      const priceRankTrigger = sortedCloses[rankIndex];
+      const rankIndex = Math.max(0, Math.ceil(priceRank * sortedCloses.length) - 1);
+      const trigger = sortedCloses[rankIndex];
+      return {
+        actionable: points[latestIndex].close > trigger,
+        trigger
+      };
+    }
+
+    function floorHoldCallSetup(points, latestIndex, floorPrice, callPriceRank = DEFAULT_CALL_PRICE_RANK) {
+      const priceRankSetup = callPriceRankSetup(points, latestIndex, FLOOR_CALL_LOOKBACK_DAYS, callPriceRank);
+      if (!priceRankSetup.disabled && !Number.isFinite(priceRankSetup.trigger)) {
+        return {
+          actionable: false,
+          detail: priceRankSetup.detail
+        };
+      }
+
+      const historyStart = latestIndex - FLOOR_CALL_LOOKBACK_DAYS;
+      const completedCloses = points.slice(historyStart, latestIndex).map((point) => point.close);
+      const sortedCloses = completedCloses.slice().sort((left, right) => left - right);
+      const priceRankTrigger = priceRankSetup.disabled ? Number.NEGATIVE_INFINITY : priceRankSetup.trigger;
       const currentPrice = points[latestIndex].close;
       const sigma = estimateSigma(points, latestIndex);
       const drift = estimateDrift(points, latestIndex);
@@ -2225,6 +2288,8 @@
       return {
         actionable,
         trigger,
+        priceRankTrigger: priceRankSetup.disabled ? null : priceRankTrigger,
+        priceRankDisabled: priceRankSetup.disabled,
         currentSurvival,
         quote: {
           strike,
@@ -2234,32 +2299,41 @@
       };
     }
 
-    function floorHoldCallOverlay(points, simulation) {
+    function floorHoldCallOverlay(points, simulation, config) {
       if (!points.length || !simulation || simulation.currentRegime !== "Floor hold") {
         return {
           actionable: false,
           detail: "Available only while the model is in Floor hold."
         };
       }
-      return floorHoldCallSetup(points, points.length - 1, simulation.floorHoldPrice);
+      return floorHoldCallSetup(points, points.length - 1, simulation.floorHoldPrice, config.callPriceRank);
     }
 
-    function callSuggestionHtml(name, quote) {
+    function callSuggestionHtml(name, quote, priceRankSetup = null, callPriceRank = DEFAULT_CALL_PRICE_RANK) {
       const statusClass = quote ? "call-sell" : "call-no-sale";
       const status = quote ? "Sell call" : "No sale";
       const detail = quote ? formatSuggestedCallQuote(quote) : "";
+      const priceRankDetail = priceRankSetup && Number.isFinite(priceRankSetup.trigger)
+        ? '<div class="call-detail">Price must be &gt; ' + formatMoneyCents(priceRankSetup.trigger) +
+          ' (' + formatPercent(callPriceRank) + ' percentile of the prior 10 completed closes).</div>'
+        : (priceRankSetup && priceRankSetup.detail ? '<div class="call-detail">' + priceRankSetup.detail + '</div>' : '');
       return '<div class="call-suggestion">' +
         '<div class="call-suggestion-name">' + name + '</div>' +
         '<div class="' + statusClass + '">' + status + '</div>' +
         (detail ? '<div class="call-detail">' + detail + '</div>' : '') +
+        priceRankDetail +
         '</div>';
     }
 
-    function floorCallSuggestionHtml(overlay) {
+    function floorCallSuggestionHtml(overlay, callPriceRank) {
+      const priceRankDetail = Number.isFinite(overlay.priceRankTrigger)
+        ? '<div class="call-detail">' + formatPercent(callPriceRank) + ' percentile price: ' + formatMoneyCents(overlay.priceRankTrigger) + '.</div>'
+        : (overlay.priceRankDisabled ? '<div class="call-detail">Price percentile filter is off.</div>' : '');
       if (!overlay.actionable) {
         const triggerDetail = overlay.quote
           ? '<div class="call-sell">Sell call when price &gt; ' + formatMoneyCents(overlay.trigger) + '</div>' +
             '<div class="call-detail">Sample at trigger: ' + formatSuggestedCallQuote(overlay.quote) + '</div>' +
+            priceRankDetail +
             '<div class="call-detail">Requires 5-day floor survival ≥ ' + formatPercent(FLOOR_CALL_SURVIVAL) + '.</div>'
           : '<div class="call-detail">' + overlay.detail + '</div>';
         return '<div class="call-suggestion">' +
@@ -2273,14 +2347,15 @@
         '<div class="call-suggestion-name">Floor-hold overlay</div>' +
         '<div class="call-sell">Sell call now — price &gt; ' + formatMoneyCents(overlay.trigger) + '</div>' +
         '<div class="call-detail">' + formatSuggestedCallQuote(overlay.quote) + '</div>' +
+        priceRankDetail +
         '<div class="call-detail">5-day floor survival: ' + formatPercent(overlay.currentSurvival) + '</div>' +
         '</div>';
     }
 
-    function formatSuggestedCalls(currentQuote, floorOverlay) {
+    function formatSuggestedCalls(currentQuote, floorOverlay, regularCallPriceRank, callPriceRank) {
       return '<div class="call-suggestions">' +
-        callSuggestionHtml("Current model", currentQuote) +
-        floorCallSuggestionHtml(floorOverlay) +
+        callSuggestionHtml("Current model", currentQuote, regularCallPriceRank, callPriceRank) +
+        floorCallSuggestionHtml(floorOverlay, callPriceRank) +
         '<div class="call-detail">Regular market hours only. Option prices are estimates.</div>' +
         '</div>';
     }
@@ -2584,9 +2659,22 @@
       const rows = [
         ["Price", formatMoneyCents(points[latestIndex].close)]
       ];
-      const floorHoldSellBelow = simulation && simulation.currentRegime === "Floor hold"
-        ? simulation.floorHoldPrice
+      const isInvested = simulation && simulation.investedSeries.length
+        ? simulation.investedSeries[simulation.investedSeries.length - 1]
+        : true;
+      const floorPrice = simulation && Number.isFinite(simulation.floorPrice)
+        ? simulation.floorPrice
         : null;
+      const thresholdLabel = isInvested ? "Sell Below" : "Buy Above";
+
+      function thresholdWithFloor(rawThreshold) {
+        if (!Number.isFinite(rawThreshold)) {
+          return null;
+        }
+        return isInvested && floorPrice !== null
+          ? Math.min(rawThreshold, floorPrice)
+          : rawThreshold;
+      }
 
       if (config.maType === "simple") {
         const sma = maSeries[latestIndex];
@@ -2601,22 +2689,20 @@
           const displayedShortEma = roundCents(currentEma.shortEma);
           const displayedLongEma = roundCents(currentEma.longEma);
           const rawSellBelow = emaCrossoverSellBelowFromCurrent(displayedShortEma, displayedLongEma, config.smaWindow);
-          const sellBelow = floorHoldSellBelow !== null ? floorHoldSellBelow : rawSellBelow;
+          const sellBelow = thresholdWithFloor(rawSellBelow);
           rows.push(["Short EMA " + currentEma.fastWindow, formatMoneyCents(displayedShortEma)]);
           rows.push(["Long EMA " + currentEma.slowWindow, formatMoneyCents(displayedLongEma)]);
           rows.push(["EMA Spread", formatPercent(currentEma.longEma === 0 ? 0 : ((currentEma.shortEma - currentEma.longEma) / currentEma.longEma))]);
           if (sellBelow !== null) {
-            rows.push(["Sell Below", formatMoneyCents(sellBelow)]);
+            rows.push([thresholdLabel, formatMoneyCents(sellBelow)]);
           }
         }
       } else if (isZeroLineSignalType(config.maType) && isLeastSquaresType(config.maType) && !isPredictedLeastSquaresType(config.maType)) {
         const slope = signalSeries[latestIndex];
-        const sellBelow = floorHoldSellBelow !== null
-          ? floorHoldSellBelow
-          : computeSellBelow(points, config, maSeries, signalSeries);
+        const sellBelow = thresholdWithFloor(computeSellBelow(points, config, maSeries, signalSeries));
         rows.push(["Slope", formatSlopePercent(slope)]);
         if (sellBelow !== null && Number.isFinite(sellBelow)) {
-          rows.push(["Sell Below", formatMoneyCents(sellBelow)]);
+          rows.push([thresholdLabel, formatMoneyCents(sellBelow)]);
         }
       }
 
@@ -2921,6 +3007,22 @@
           action: event.action,
           reason: event.reason
         }));
+      const assignmentSales = signalEvents
+        .filter((event) => event.action === "Assignment sale")
+        .map((event) => ({
+          x: event.date,
+          y: Number(event.price.toFixed(2)),
+          action: event.action,
+          reason: event.reason
+        }));
+      const assignmentRepurchases = signalEvents
+        .filter((event) => event.action === "Assignment repurchase")
+        .map((event) => ({
+          x: event.date,
+          y: Number(event.price.toFixed(2)),
+          action: event.action,
+          reason: event.reason
+        }));
 
       if (chart) {
         chart.destroy();
@@ -3077,6 +3179,32 @@
           backgroundColor: "#c44536",
           borderColor: "#8d2f24",
           borderWidth: 1
+        },
+        {
+          type: "scatter",
+          label: "Assignment sale",
+          data: assignmentSales,
+          yAxisID: "price",
+          pointRadius: 6,
+          pointHoverRadius: 7,
+          pointStyle: "triangle",
+          pointRotation: 180,
+          backgroundColor: "#ff0000",
+          borderColor: "#8b0000",
+          borderWidth: 2
+        },
+        {
+          type: "scatter",
+          label: "Assignment repurchase",
+          data: assignmentRepurchases,
+          yAxisID: "price",
+          pointRadius: 6,
+          pointHoverRadius: 7,
+          pointStyle: "triangle",
+          pointRotation: 0,
+          backgroundColor: "#ff0000",
+          borderColor: "#8b0000",
+          borderWidth: 2
         }
       );
 
@@ -3116,7 +3244,8 @@
                   if (value === null || value === undefined) {
                     return context.dataset.label + ": --";
                   }
-                  if (context.dataset.label === "Buy signal" || context.dataset.label === "Sell signal") {
+                  if (context.dataset.label === "Buy signal" || context.dataset.label === "Sell signal" ||
+                      context.dataset.label === "Assignment sale" || context.dataset.label === "Assignment repurchase") {
                     const raw = context.raw || {};
                     return (raw.action || context.dataset.label) + ": " + raw.reason + " at " + value.toLocaleString(undefined, {
                       style: "currency",
@@ -3326,7 +3455,11 @@
       renderChartRange(config);
 
       const latest = points[points.length - 1];
-      const suggestion = isBuyHoldType(config.maType) || config.delta <= 0
+      const regularCallPriceRank = !isBuyHoldType(config.maType) && config.delta > 0 && simulation.currentRegime === "Invested"
+        ? callPriceRankSetup(points, points.length - 1, CALL_PRICE_RANK_LOOKBACK_DAYS, config.callPriceRank)
+        : null;
+      const suggestion = isBuyHoldType(config.maType) || config.delta <= 0 ||
+        (regularCallPriceRank && !regularCallPriceRank.actionable)
         ? { termDays: 0, estSurvival: 0, rawSurvival: 0 }
         : chooseSuggestedTerm(points, simulation.smaSeries, simulation.tradeSignalSeries || simulation.signalSeries, config.maType, points.length - 1, config.survivalThreshold, config.delta, simulation.survivalCalibration, config.maxTerm, config.smaWindow);
       latestEl.textContent = "Latest close: $" + latest.close.toFixed(2) + " (" + formatDate(latest.date) + ")";
@@ -3338,8 +3471,8 @@
       metricCurrentLabelEl.textContent = isZeroLineSignalType(config.maType) && isLeastSquaresType(config.maType) && !isPredictedLeastSquaresType(config.maType) ? "Price / Slope" : "Current";
       metricCurrentEl.innerHTML = formatCurrentMetric(points, simulation.smaSeries, simulation.signalSeries, config, simulation);
       const currentCallQuote = suggestedCallQuote(points, config, suggestion);
-      const floorCallOverlay = floorHoldCallOverlay(points, simulation);
-      metricSuggestedTermEl.innerHTML = formatSuggestedCalls(currentCallQuote, floorCallOverlay);
+      const floorCallOverlay = floorHoldCallOverlay(points, simulation, config);
+      metricSuggestedTermEl.innerHTML = formatSuggestedCalls(currentCallQuote, floorCallOverlay, regularCallPriceRank, config.callPriceRank);
       metricExpiredOtmEl.textContent = String(simulation.expiredOtmCount) + " | " + formatMoney(simulation.expiredOtmPnl);
       metricForcedSalesEl.textContent = String(simulation.boughtBackCount) + " | " + formatMoney(simulation.boughtBackPnl);
       metricCalloutsEl.textContent = String(simulation.assignedCount) + " | " + formatMoney(simulation.assignedPnl);
@@ -3397,7 +3530,10 @@
         const termDescription = config.maxTerm === null
           ? "adaptive 20/15/10/5-day terms"
           : "adaptive terms capped at " + config.maxTerm + " days";
-        subheadEl.textContent = "Full-history backtest with " + formatPercent(config.delta) + " delta calls, " + termDescription + " driven by a " + formatPercent(config.survivalThreshold) + " empirically calibrated survival threshold, a " + config.delayDays + "-day cooldown after " + maName(config.maType, config.smaWindow) + " breakdowns, " + config.whipsawDays + "-day floor hold after loss exits, and 4% cash yield while out of market.";
+        const priceRankDescription = config.callPriceRank > 0
+          ? " sold only above the " + formatPercent(config.callPriceRank) + " percentile of the prior 10 completed closes"
+          : " with the price-percentile filter off";
+        subheadEl.textContent = "Full-history backtest with " + formatPercent(config.delta) + " delta calls" + priceRankDescription + ", " + termDescription + " driven by a " + formatPercent(config.survivalThreshold) + " empirically calibrated survival threshold, a " + config.delayDays + "-day cooldown after " + maName(config.maType, config.smaWindow) + " breakdowns, " + config.whipsawDays + "-day floor hold after loss exits, and 4% cash yield while out of market.";
       }
       dataSourceEl.textContent = currentDataSource || ("Daily prices (" + symbol + ")");
       maLegendLabelEl.textContent = maLabel(config.maType, config.smaWindow);
@@ -3410,6 +3546,7 @@
       deltaInput.value = config.delta.toFixed(2);
       delayInput.value = String(config.delayDays);
       optionDaysInput.value = config.survivalThreshold.toFixed(2);
+      callPriceRankInput.value = String(Math.round(config.callPriceRank * 100));
       maxTermInput.value = config.maxTerm === null ? "" : String(config.maxTerm);
       whipsawInput.value = String(config.whipsawDays);
     }
@@ -3423,6 +3560,7 @@
         "&DELTA=" + encodeURIComponent(config.delta.toFixed(2)) +
         "&DELAY=" + encodeURIComponent(config.delayDays) +
         "&SURVIVAL_PROB=" + encodeURIComponent(config.survivalThreshold.toFixed(2)) +
+        "&CALL_PRICE_RANK=" + encodeURIComponent(config.callPriceRank.toFixed(2)) +
         "&STARTING_CAPITAL=" + encodeURIComponent(config.startingCapital.toFixed(2)) +
         "&WHIPSAW_DAYS=" + encodeURIComponent(config.whipsawDays)
       );
@@ -3460,6 +3598,7 @@
         delta: Math.min(0.99, Math.max(0, Number.parseFloat(deltaInput.value || String(DEFAULT_DELTA)))),
         delayDays: Math.max(0, Number.parseInt(delayInput.value || String(DEFAULT_DELAY_DAYS), 10)),
         survivalThreshold: Math.min(0.99, Math.max(0, Number.parseFloat(optionDaysInput.value || String(DEFAULT_SURVIVAL_THRESHOLD)))),
+        callPriceRank: Math.min(1.00, Math.max(0, Number.parseFloat(callPriceRankInput.value || String(DEFAULT_CALL_PRICE_RANK * 100)) / 100)),
         maxTerm: maxTermInput.value.trim() === ""
           ? null
           : Math.max(1, Number.parseInt(maxTermInput.value, 10) || 1),
@@ -3492,6 +3631,7 @@
       delta: getDelta(),
       delayDays: getDelayDays(),
       survivalThreshold: getSurvivalThreshold(),
+      callPriceRank: getCallPriceRank(),
       maxTerm: getMaxTerm(),
       startingCapital: getStartingCapital(),
       whipsawDays: getWhipsawDays(initialSmaWindow)
